@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, body::Bytes};
 use hyper_util::client::legacy::Client;
@@ -12,11 +12,18 @@ mod redis;
 use redis::RedisModule;
 
 #[derive(Parser)]
+#[command(group(
+    ArgGroup::new("action")
+        .required(true) // Ensures at least one is provided
+        .args(["origin", "clear_cache"]),
+))]
 struct CliArgs {
     #[arg(short, long)]
-    origin: String,
+    origin: Option<String>,
     #[arg(short, long, default_value_t = 3000)]
     port: u16,
+    #[arg(short, long, default_value_t = false)]
+    clear_cache: bool,
 }
 
 #[tokio::main]
@@ -24,6 +31,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = CliArgs::parse();
     println!("origin: {:?}, port: {:?}", args.origin, args.port);
     let mut redis_module = RedisModule::new("redis://127.0.0.1/").await?;
+    if args.clear_cache {
+        redis_module.clear().await?;
+        println!("Cleared Cache");
+        return Ok(());
+    }
     let listener = TcpListener::bind(format!("127.0.0.1:{}", args.port)).await?;
     println!("Server listening on port {}", args.port);
     loop {
@@ -100,7 +112,10 @@ async fn process_socket(
             socket.write_all(response_line.as_bytes()).await?;
             return Ok(());
         }
-        send_proxy_request(socket, &req, &args.origin, redis_module).await?;
+        if args.origin.is_none() {
+            return Ok(());
+        }
+        send_proxy_request(socket, &req, &args.origin.clone().unwrap(), redis_module).await?;
     }
     Ok(())
 }
