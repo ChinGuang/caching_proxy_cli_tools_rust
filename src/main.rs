@@ -92,7 +92,7 @@ async fn process_socket(
             let cache_body = format!("{}{}", cache_body, std::str::from_utf8(&req.body)?);
             println!("Cached response: {}", cache_body);
             let response_line = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Cache: HIT\r\n\r\n{}",
                 cache_body.len(),
                 cache_body
             );
@@ -154,6 +154,9 @@ async fn send_proxy_request(
             let header_line = format!("{}: {}\r\n", name, value.to_str().unwrap_or(""));
             socket.write_all(header_line.as_bytes()).await?;
         }
+        socket
+            .write_all(format!("X-Cache: MISS\r\n").as_bytes())
+            .await?;
         socket.write_all(b"\r\n").await?;
         println!("Response headers: {:?}", proxy_resp.headers());
         while let Some(frame) = proxy_resp.frame().await {
