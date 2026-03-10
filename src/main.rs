@@ -102,7 +102,6 @@ async fn process_socket(
         let cache_body = redis_module.hget(&method_str, &cache_key).await?;
         if let Some(cache_body) = cache_body {
             let cache_body = format!("{}{}", cache_body, std::str::from_utf8(&req.body)?);
-            println!("Cached response: {}", cache_body);
             let response_line = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Cache: HIT\r\n\r\n{}",
                 cache_body.len(),
@@ -157,7 +156,6 @@ async fn send_proxy_request(
             }
         }
 
-        println!("Response: {:?}", proxy_resp.status());
         let status_line = format!(
             "{:?} {} {}\r\n",
             proxy_resp.version(),
@@ -173,12 +171,10 @@ async fn send_proxy_request(
             .write_all(format!("X-Cache: MISS\r\n").as_bytes())
             .await?;
         socket.write_all(b"\r\n").await?;
-        println!("Response headers: {:?}", proxy_resp.headers());
         while let Some(frame) = proxy_resp.frame().await {
             let frame = frame?;
             if let Some(chunk) = frame.data_ref() {
                 let chunk_str = String::from_utf8_lossy(chunk);
-                println!("Body Chunk: {}", chunk_str);
                 let cache_key = format!("{}{}", req.method.to_string(), req.path);
                 socket.write_all(chunk).await?;
                 redis_module
