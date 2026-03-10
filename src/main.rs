@@ -1,6 +1,6 @@
 use clap::Parser;
 use http_body_util::{BodyExt, Full};
-use hyper::{Request, body::Bytes};
+use hyper::{Method, Request, body::Bytes};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use std::collections::HashMap;
@@ -25,12 +25,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("Server listening on port {}", args.port);
     loop {
         let (mut socket, _) = listener.accept().await?;
-        process_socket(&mut socket, &args).await;
+        match process_socket(&mut socket, &args).await {
+            Ok(_) => {}
+            Err(e) => eprintln!("Error: {}", e),
+        }
     }
 }
 
 struct HttpRequest {
-    method: String,
+    method: Method,
     path: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
@@ -67,7 +70,7 @@ async fn parse_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     }
 
     Some(HttpRequest {
-        method,
+        method: method.parse::<Method>().expect("Invalid HTTP method"),
         path,
         headers,
         body,
@@ -93,6 +96,7 @@ async fn process_socket(
         loop {
             let proxy_req = Request::builder()
                 .uri(url.clone())
+                .method(&req.method)
                 .header(hyper::header::HOST, url.host().unwrap())
                 .body(Full::new(Bytes::from(req.body.clone())))?;
 
