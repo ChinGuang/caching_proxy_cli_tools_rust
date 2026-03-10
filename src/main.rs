@@ -8,6 +8,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
 };
+mod redis;
+use redis::RedisModule;
 
 #[derive(Parser)]
 struct CliArgs {
@@ -21,11 +23,12 @@ struct CliArgs {
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = CliArgs::parse();
     println!("origin: {:?}, port: {:?}", args.origin, args.port);
+    let mut redis_module = RedisModule::new("redis://127.0.0.1/").await?;
     let listener = TcpListener::bind(format!("127.0.0.1:{}", args.port)).await?;
     println!("Server listening on port {}", args.port);
     loop {
         let (mut socket, _) = listener.accept().await?;
-        match process_socket(&mut socket, &args).await {
+        match process_socket(&mut socket, &args, &mut redis_module).await {
             Ok(_) => {}
             Err(e) => eprintln!("Error: {}", e),
         }
@@ -78,64 +81,81 @@ async fn parse_request(stream: &mut TcpStream) -> Option<HttpRequest> {
 async fn process_socket(
     socket: &mut TcpStream,
     args: &CliArgs,
+    redis_module: &mut RedisModule,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let req = parse_request(socket).await;
     if let Some(req) = req {
-        let mut url = format!("{}{}", args.origin, req.path).parse::<hyper::Uri>()?;
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .expect("no native root CA certificates found")
-            .https_only()
-            .enable_http1()
-            .build();
-        let client = Client::builder(TokioExecutor::new()).build(https);
-        let mut redirects = 0;
-        const MAX_REDIRECTS: usize = 5;
-        loop {
-            let proxy_req = Request::builder()
-                .uri(url.clone())
-                .method(&req.method)
-                .header(hyper::header::HOST, url.host().unwrap())
-                .body(Full::new(Bytes::from(req.body.clone())))?;
-
-            let mut proxy_resp = client.request(proxy_req).await?;
-            if proxy_resp.status().is_redirection() && redirects < MAX_REDIRECTS {
-                redirects += 1;
-                if let Some(location) = proxy_resp.headers().get(hyper::header::LOCATION) {
-                    let loc_str = location.to_str()?;
-                    url = if loc_str.starts_with("http") {
-                        loc_str.parse()?
-                    } else {
-                        format!("{}{}", args.origin, loc_str).parse()?
-                    };
-                    continue;
-                }
-            }
-
-            println!("Response: {:?}", proxy_resp.status());
-            let status_line = format!(
-                "{:?} {} {}\r\n",
-                proxy_resp.version(),
-                proxy_resp.status().as_u16(),
-                proxy_resp.status().canonical_reason().unwrap_or("")
-            );
-            socket.write_all(status_line.as_bytes()).await?;
-            for (name, value) in proxy_resp.headers() {
-                let header_line = format!("{}: {}\r\n", name, value.to_str().unwrap_or(""));
-                socket.write_all(header_line.as_bytes()).await?;
-            }
-            socket.write_all(b"\r\n").await?;
-            println!("Response headers: {:?}", proxy_resp.headers());
-            while let Some(frame) = proxy_resp.frame().await {
-                let frame = frame?;
-                if let Some(chunk) = frame.data_ref() {
-                    println!("Body Chunk: {}", String::from_utf8_lossy(chunk));
-                    socket.write_all(chunk).await?;
-                }
-            }
-
-            break;
+        let method_str = req.method.to_string();
+        let cache_key = format!("{}{}", method_str, req.path);
+        let cache_body = redis_module.hget(&method_str, &cache_key).await?;
+        if let Some(cache_body) = cache_body {
+            socket.write_all(cache_body.as_bytes()).await?;
+            return Ok(());
         }
+        send_proxy_request(socket, &req, &args.origin).await?;
+    }
+    Ok(())
+}
+
+async fn send_proxy_request(
+    socket: &mut TcpStream,
+    req: &HttpRequest,
+    origin: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut url = format!("{}{}", origin, req.path).parse::<hyper::Uri>()?;
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .expect("no native root CA certificates found")
+        .https_only()
+        .enable_http1()
+        .build();
+    let client = Client::builder(TokioExecutor::new()).build(https);
+    let mut redirects = 0;
+    const MAX_REDIRECTS: usize = 5;
+    loop {
+        let proxy_req = Request::builder()
+            .uri(url.clone())
+            .method(&req.method)
+            .header(hyper::header::HOST, url.host().unwrap())
+            .body(Full::new(Bytes::from(req.body.clone())))?;
+
+        let mut proxy_resp = client.request(proxy_req).await?;
+        if proxy_resp.status().is_redirection() && redirects < MAX_REDIRECTS {
+            redirects += 1;
+            if let Some(location) = proxy_resp.headers().get(hyper::header::LOCATION) {
+                let loc_str = location.to_str()?;
+                url = if loc_str.starts_with("http") {
+                    loc_str.parse()?
+                } else {
+                    format!("{}{}", origin, loc_str).parse()?
+                };
+                continue;
+            }
+        }
+
+        println!("Response: {:?}", proxy_resp.status());
+        let status_line = format!(
+            "{:?} {} {}\r\n",
+            proxy_resp.version(),
+            proxy_resp.status().as_u16(),
+            proxy_resp.status().canonical_reason().unwrap_or("")
+        );
+        socket.write_all(status_line.as_bytes()).await?;
+        for (name, value) in proxy_resp.headers() {
+            let header_line = format!("{}: {}\r\n", name, value.to_str().unwrap_or(""));
+            socket.write_all(header_line.as_bytes()).await?;
+        }
+        socket.write_all(b"\r\n").await?;
+        println!("Response headers: {:?}", proxy_resp.headers());
+        while let Some(frame) = proxy_resp.frame().await {
+            let frame = frame?;
+            if let Some(chunk) = frame.data_ref() {
+                println!("Body Chunk: {}", String::from_utf8_lossy(chunk));
+                socket.write_all(chunk).await?;
+            }
+        }
+
+        break;
     }
     Ok(())
 }
