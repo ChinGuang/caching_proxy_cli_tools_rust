@@ -35,7 +35,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 struct HttpRequest {
     method: Method,
     path: String,
-    headers: HashMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -72,7 +71,6 @@ async fn parse_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     Some(HttpRequest {
         method: method.parse::<Method>().expect("Invalid HTTP method"),
         path,
-        headers,
         body,
     })
 }
