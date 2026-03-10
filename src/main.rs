@@ -89,10 +89,18 @@ async fn process_socket(
         let cache_key = format!("{}{}", method_str, req.path);
         let cache_body = redis_module.hget(&method_str, &cache_key).await?;
         if let Some(cache_body) = cache_body {
-            socket.write_all(cache_body.as_bytes()).await?;
+            let cache_body = format!("{}{}", cache_body, std::str::from_utf8(&req.body)?);
+            println!("Cached response: {}", cache_body);
+            let response_line = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                cache_body.len(),
+                cache_body
+            );
+
+            socket.write_all(response_line.as_bytes()).await?;
             return Ok(());
         }
-        send_proxy_request(socket, &req, &args.origin).await?;
+        send_proxy_request(socket, &req, &args.origin, redis_module).await?;
     }
     Ok(())
 }
@@ -101,6 +109,7 @@ async fn send_proxy_request(
     socket: &mut TcpStream,
     req: &HttpRequest,
     origin: &str,
+    redis_module: &mut RedisModule,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut url = format!("{}{}", origin, req.path).parse::<hyper::Uri>()?;
     let https = hyper_rustls::HttpsConnectorBuilder::new()
@@ -150,8 +159,13 @@ async fn send_proxy_request(
         while let Some(frame) = proxy_resp.frame().await {
             let frame = frame?;
             if let Some(chunk) = frame.data_ref() {
-                println!("Body Chunk: {}", String::from_utf8_lossy(chunk));
+                let chunk_str = String::from_utf8_lossy(chunk);
+                println!("Body Chunk: {}", chunk_str);
+                let cache_key = format!("{}{}", req.method.to_string(), req.path);
                 socket.write_all(chunk).await?;
+                redis_module
+                    .hset(&req.method.to_string(), &cache_key, &chunk_str)
+                    .await?;
             }
         }
 
