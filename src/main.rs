@@ -1,10 +1,11 @@
 use clap::Parser;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes};
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use std::collections::HashMap;
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
 };
 
@@ -79,34 +80,60 @@ async fn process_socket(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let req = parse_request(socket).await;
     if let Some(req) = req {
-        let url = format!("{}{}", args.origin, req.path).parse::<hyper::Uri>()?;
+        let mut url = format!("{}{}", args.origin, req.path).parse::<hyper::Uri>()?;
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_native_roots()
+            .expect("no native root CA certificates found")
+            .https_only()
+            .enable_http1()
+            .build();
+        let client = Client::builder(TokioExecutor::new()).build(https);
+        let mut redirects = 0;
+        const MAX_REDIRECTS: usize = 5;
+        loop {
+            let proxy_req = Request::builder()
+                .uri(url.clone())
+                .header(hyper::header::HOST, url.host().unwrap())
+                .body(Full::new(Bytes::from(req.body.clone())))?;
 
-        let host = url.host().expect("uri has no host");
-        let port = url.port_u16().unwrap_or(80);
-
-        let address = format!("{}:{}", host, port);
-        let stream = TcpStream::connect(address).await.unwrap();
-
-        let io = TokioIo::new(stream);
-
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io).await?;
-        tokio::task::spawn(async move {
-            if let Err(err) = conn.await {
-                println!("Connection failed: {:?}", err);
+            let mut proxy_resp = client.request(proxy_req).await?;
+            if proxy_resp.status().is_redirection() && redirects < MAX_REDIRECTS {
+                redirects += 1;
+                if let Some(location) = proxy_resp.headers().get(hyper::header::LOCATION) {
+                    let loc_str = location.to_str()?;
+                    url = if loc_str.starts_with("http") {
+                        loc_str.parse()?
+                    } else {
+                        format!("{}{}", args.origin, loc_str).parse()?
+                    };
+                    continue;
+                }
             }
-        });
-        let authority = url.authority().unwrap().clone();
 
-        let body = Full::new(Bytes::from(req.body));
+            println!("Response: {:?}", proxy_resp.status());
+            let status_line = format!(
+                "{:?} {} {}\r\n",
+                proxy_resp.version(),
+                proxy_resp.status().as_u16(),
+                proxy_resp.status().canonical_reason().unwrap_or("")
+            );
+            socket.write_all(status_line.as_bytes()).await?;
+            for (name, value) in proxy_resp.headers() {
+                let header_line = format!("{}: {}\r\n", name, value.to_str().unwrap_or(""));
+                socket.write_all(header_line.as_bytes()).await?;
+            }
+            socket.write_all(b"\r\n").await?;
+            println!("Response headers: {:?}", proxy_resp.headers());
+            while let Some(frame) = proxy_resp.frame().await {
+                let frame = frame?;
+                if let Some(chunk) = frame.data_ref() {
+                    println!("Body Chunk: {}", String::from_utf8_lossy(chunk));
+                    socket.write_all(chunk).await?;
+                }
+            }
 
-        let proxy_req = Request::builder()
-            .uri(url)
-            .header(hyper::header::HOST, authority.as_str())
-            .body(body)?;
-        let proxy_resp = sender.send_request(proxy_req).await?;
-
-        println!("Response status: {}", proxy_resp.status());
+            break;
+        }
     }
     Ok(())
 }
